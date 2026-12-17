@@ -6,7 +6,7 @@
 set -euo pipefail
 
 # ===== 全局变量 =====
-SAFEKIT_VERSION="1.2.2"
+SAFEKIT_VERSION="1.2.3"
 LOG_FILE="${SSH_SAFEKIT_LOG:-/var/log/ssh-safekit.log}"
 BACKUP_DIR="/etc/ssh/backups"
 BACKUP_KEEP=20
@@ -906,15 +906,76 @@ menu_ssh_keys() {
     done
 }
 # ===== 模块 3: Fail2ban =====
+fail2ban_client_ping() {
+    if command -v timeout &>/dev/null; then
+        timeout 5 fail2ban-client ping &>/dev/null
+    else
+        fail2ban-client ping &>/dev/null
+    fi
+}
+
+wait_fail2ban_ready() {
+    local attempts="${1:-5}"
+    local i
+    for ((i=1; i<=attempts; i++)); do
+        if fail2ban_client_ping; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+fail2ban_service_hint() {
+    echo "  排查命令:"
+    case "$INIT_SYSTEM" in
+        systemd)
+            echo "    sudo systemctl status fail2ban --no-pager -l"
+            echo "    sudo journalctl -u fail2ban -n 30 --no-pager"
+            ;;
+        openrc)
+            echo "    sudo rc-service fail2ban status"
+            ;;
+        sysvinit)
+            echo "    sudo service fail2ban status"
+            ;;
+    esac
+    echo "    sudo tail -n 30 /var/log/fail2ban.log"
+}
+
+ensure_fail2ban_running() {
+    if fail2ban_client_ping; then
+        return 0
+    fi
+
+    if ! service_enable fail2ban; then
+        log_warn "设置 Fail2ban 开机自启失败"
+    fi
+    if ! service_start fail2ban; then
+        log_error "Fail2ban 服务启动失败"
+        fail2ban_service_hint
+        return 1
+    fi
+
+    if wait_fail2ban_ready 5; then
+        log_info "Fail2ban 服务已启动"
+        return 0
+    fi
+
+    log_error "Fail2ban 服务未能就绪"
+    fail2ban_service_hint
+    return 1
+}
+
 install_fail2ban() {
     if command -v fail2ban-client &>/dev/null; then
         log_info "fail2ban 已安装"
-        return 0
+        ensure_fail2ban_running
+        return $?
     fi
     if confirm "安装 fail2ban?"; then
         install_pkg "fail2ban" || return 1
-        service_enable fail2ban
-        service_start fail2ban
+        ensure_fail2ban_running
     else
         skip_pause
         return 1
@@ -922,6 +983,11 @@ install_fail2ban() {
 }
 
 configure_fail2ban_jail() {
+    if ! command -v fail2ban-client &>/dev/null; then
+        log_warn "fail2ban 未安装，请先选择 1) 安装 Fail2ban"
+        return
+    fi
+
     detect_ssh_port
     local jail_dir="/etc/fail2ban/jail.d"
     local jail_file="${jail_dir}/sshd-ssh-safekit.local"
@@ -955,7 +1021,11 @@ banaction = %(banaction_allports)s
 EOF
 
     log_info "Fail2ban 配置已写入 ${jail_file}"
-    service_restart fail2ban
+    if ! service_restart fail2ban; then
+        log_error "Fail2ban 重启失败"
+        fail2ban_service_hint
+        return 1
+    fi
     log_info "Fail2ban 已重启，等待 jail 激活..."
     echo ""
 
@@ -969,7 +1039,7 @@ EOF
     done
 
     if [[ $jail_ok -eq 1 ]]; then
-        fail2ban-client status sshd
+        fail2ban-client status sshd || log_warn "获取 sshd jail 状态失败"
     else
         log_warn "sshd jail 尚未激活，可稍后用以下命令检查："
         echo ""
@@ -983,6 +1053,29 @@ EOF
     fi
 }
 
+print_fail2ban_status() {
+    local label="${1:-Fail2ban}" output result=0
+    local -a query=(fail2ban-client status "$@")
+    if command -v timeout &>/dev/null; then
+        query=(timeout 5 "${query[@]}")
+    fi
+
+    output=$("${query[@]}" 2>&1) || result=$?
+    if [[ -n "${output//[[:space:]]/}" ]]; then
+        printf '%s\n' "$output"
+    fi
+    if [[ $result -eq 124 ]]; then
+        log_warn "查询 ${label} 状态超时（5 秒）"
+    elif [[ $result -ne 0 ]]; then
+        log_warn "查询 ${label} 状态失败（退出码 ${result}）"
+    elif [[ -z "${output//[[:space:]]/}" ]]; then
+        log_warn "未收到 ${label} 状态信息"
+    else
+        return 0
+    fi
+    return 1
+}
+
 show_fail2ban_status() {
     echo ""
     if ! command -v fail2ban-client &>/dev/null; then
@@ -990,9 +1083,17 @@ show_fail2ban_status() {
         return
     fi
     echo "${BOLD}Fail2ban 状态:${RESET}"
-    fail2ban-client status 2>/dev/null
+    if ! print_fail2ban_status; then
+        if service_is_active fail2ban; then
+            log_warn "Fail2ban 服务运行中，请检查客户端连接和控制套接字"
+        else
+            log_warn "未检测到运行中的 Fail2ban 服务"
+        fi
+        fail2ban_service_hint
+        return
+    fi
     echo ""
-    fail2ban-client status sshd 2>/dev/null || log_warn "sshd jail 未运行"
+    print_fail2ban_status sshd || log_warn "请检查 sshd jail 是否已配置并启用"
 }
 
 unban_ip() {
@@ -1009,6 +1110,10 @@ unban_ip() {
     if ! validate_ip "$ip"; then
         log_error "无效的 IP 地址格式: ${ip}"
         return 1
+    fi
+    if ! fail2ban_client_ping; then
+        log_warn "fail2ban 服务未运行，无法解封 IP"
+        return
     fi
     fail2ban-client set sshd unbanip "$ip" && log_info "已解封 ${ip}" || log_error "解封失败（可能该 IP 未被封禁）"
 }
@@ -1519,8 +1624,12 @@ findtime = 600
 maxretry = 5
 banaction = %(banaction_allports)s
 EOF
-            service_restart fail2ban
-            log_info "Fail2ban 已配置 (bantime=3600s, maxretry=5)"
+            if service_restart fail2ban && wait_fail2ban_ready 5; then
+                log_info "Fail2ban 已配置 (bantime=3600s, maxretry=5)"
+            else
+                log_error "Fail2ban 重启失败或服务未就绪"
+                fail2ban_service_hint
+            fi
         fi
     fi
     echo ""
@@ -1680,8 +1789,10 @@ show_status() {
     echo ""
     echo "${BOLD}[Fail2ban]${RESET}"
     if command -v fail2ban-client &>/dev/null; then
-        if service_is_active fail2ban; then
+        if fail2ban_client_ping; then
             fail2ban-client status sshd 2>/dev/null | sed 's/^/  /' || echo "  sshd jail 未启用"
+        elif service_is_active fail2ban; then
+            echo "  fail2ban 服务运行中，但无法连接控制套接字"
         else
             echo "  fail2ban 未运行"
         fi
